@@ -25,12 +25,6 @@ pub enum WireFrame {
     AdminNotification(AdminNotificationFrame),
     AdminNotificationSubmission(AdminNotificationSubmissionFrame),
     AdminNotificationDecision(AdminNotificationDecisionFrame),
-    FacePersonPolicy(FacePersonPolicyFrame),
-    FaceMonitorPolicy(FaceMonitorPolicyFrame),
-    /// 新视觉策略帧。旧客户端会把未知枚举值当作单帧解析失败并继续读取后续 TCP 行。
-    VisionPolicy(crate::vision::protocol::VisionPolicyFrame),
-    CameraFaceAlert(CameraFaceAlertFrame),
-    CameraFaceAlertFeedback(CameraFaceAlertFeedbackFrame),
     AdminRemoteUpdate(AdminRemoteUpdateFrame),
     AdminRemoteUpdateProgress(AdminRemoteUpdateProgressFrame),
     Ping,
@@ -323,102 +317,6 @@ fn default_remote_update_delivery_id(command_id: &str) -> String {
     command_id.trim().to_string()
 }
 
-/// The reference image is transferred through the issuer's LAN file server,
-/// keeping the JSON-lines control channel small and bounded.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FacePersonPolicyFrame {
-    pub person_id: String,
-    pub display_name: String,
-    #[serde(default)]
-    pub photo_url: Option<String>,
-    #[serde(default)]
-    pub photo_urls: Vec<String>,
-    #[serde(default)]
-    pub photo_sha256: Option<String>,
-    #[serde(default)]
-    pub photo_sha256s: Vec<String>,
-    #[serde(default)]
-    pub expires_at: Option<i64>,
-    pub enabled: bool,
-    pub version: i64,
-    /// upsert | disable | delete
-    pub action: String,
-    pub issued_by_device_id: String,
-    pub issued_by_nickname: String,
-    pub issued_at: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FaceMonitorPolicyFrame {
-    /// * targets all currently online devices, otherwise a concrete device id.
-    pub target_device_id: String,
-    pub min_confidence: u8,
-    #[serde(default = "default_body_min_confidence")]
-    pub body_min_confidence: u8,
-    #[serde(default = "default_face_monitor_sample_fps")]
-    pub sample_fps: u8,
-    pub consecutive_hits: u8,
-    /// Legacy fallback used by clients older than the split-cooldown protocol.
-    pub cooldown_seconds: u32,
-    #[serde(default)]
-    pub face_cooldown_seconds: u32,
-    #[serde(default)]
-    pub body_cooldown_seconds: u32,
-    #[serde(default)]
-    pub settings_locked: bool,
-    pub version: i64,
-    pub issued_by_device_id: String,
-    pub issued_by_nickname: String,
-    pub issued_at: i64,
-}
-
-fn default_body_min_confidence() -> u8 {
-    68
-}
-
-fn default_face_monitor_sample_fps() -> u8 {
-    2
-}
-
-/// A metadata-only automatic alert. It intentionally contains no frame, image
-/// URL, embedding, or any other camera evidence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CameraFaceAlertFrame {
-    pub alert_id: String,
-    pub source_kind: String,
-    pub source_device_id: String,
-    pub source_nickname: String,
-    #[serde(default)]
-    pub source_address: Option<String>,
-    pub person_id: String,
-    pub person_name: String,
-    pub confidence: u8,
-    #[serde(default = "default_confirmed_recognition_level")]
-    pub recognition_level: String,
-    #[serde(default)]
-    pub face_confidence: Option<u8>,
-    #[serde(default)]
-    pub body_confidence: Option<u8>,
-    pub consecutive_hits: u8,
-    pub policy_version: i64,
-    pub created_at: i64,
-}
-
-fn default_confirmed_recognition_level() -> String {
-    "confirmed".to_string()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CameraFaceAlertFeedbackFrame {
-    pub alert_id: String,
-    pub source_device_id: String,
-    pub responder_device_id: String,
-    pub responder_nickname: String,
-    /// real | false
-    pub result: String,
-    pub created_at: i64,
-}
-
 /// 超管下发给指定设备的通知。确认型通知由目标设备提交后，再由超管审核放行。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminNotificationFrame {
@@ -516,76 +414,6 @@ mod tests {
 
         assert!(encoded.ends_with('\n'));
         assert_eq!(decode_frame(&encoded).expect("frame should decode"), frame);
-    }
-
-    #[test]
-    fn face_person_policy_round_trips_without_embedding_photo_bytes() {
-        let frame = WireFrame::FacePersonPolicy(FacePersonPolicyFrame {
-            person_id: "person-1".to_string(),
-            display_name: "测试人员".to_string(),
-            photo_url: Some("http://192.168.1.2:1234/files/a/photo.jpg".to_string()),
-            photo_urls: vec![],
-            photo_sha256: Some("abc".to_string()),
-            photo_sha256s: vec![],
-            expires_at: None,
-            enabled: true,
-            version: 2,
-            action: "upsert".to_string(),
-            issued_by_device_id: "admin".to_string(),
-            issued_by_nickname: "管理员".to_string(),
-            issued_at: 10,
-        });
-        let encoded = encode_frame(&frame).expect("face frame encodes");
-        assert!(!encoded.contains("photo_base64"));
-        assert_eq!(decode_frame(&encoded).expect("face frame decodes"), frame);
-    }
-
-    #[test]
-    fn face_monitor_policy_round_trips() {
-        let frame = WireFrame::FaceMonitorPolicy(FaceMonitorPolicyFrame {
-            target_device_id: "*".to_string(),
-            min_confidence: 82,
-            body_min_confidence: 72,
-            sample_fps: 3,
-            consecutive_hits: 3,
-            cooldown_seconds: 60,
-            face_cooldown_seconds: 45,
-            body_cooldown_seconds: 90,
-            settings_locked: true,
-            version: 4,
-            issued_by_device_id: "admin".to_string(),
-            issued_by_nickname: "管理员".to_string(),
-            issued_at: 10,
-        });
-        let encoded = encode_frame(&frame).expect("policy frame encodes");
-        assert_eq!(decode_frame(&encoded).expect("policy frame decodes"), frame);
-    }
-
-    #[test]
-    fn camera_face_alert_round_trips_without_camera_evidence() {
-        let frame = WireFrame::CameraFaceAlert(CameraFaceAlertFrame {
-            alert_id: "face-alert-1".to_string(),
-            source_kind: "camera_face".to_string(),
-            source_device_id: "device-a".to_string(),
-            source_nickname: "摄像头设备".to_string(),
-            source_address: Some("192.168.1.9".to_string()),
-            person_id: "person-1".to_string(),
-            person_name: "指定人员".to_string(),
-            confidence: 91,
-            recognition_level: "confirmed".to_string(),
-            face_confidence: Some(91),
-            body_confidence: None,
-            consecutive_hits: 2,
-            policy_version: 3,
-            created_at: 10,
-        });
-        let encoded = encode_frame(&frame).expect("automatic alert encodes");
-        assert!(!encoded.contains("photo"));
-        assert!(!encoded.contains("embedding"));
-        assert_eq!(
-            decode_frame(&encoded).expect("automatic alert decodes"),
-            frame
-        );
     }
 
     #[test]
@@ -934,5 +762,38 @@ mod tests {
         let encoded = encode_frame(&frame).expect("frame should encode");
 
         assert_eq!(decode_frame(&encoded).expect("frame should decode"), frame);
+    }
+
+    #[test]
+    fn legacy_vision_frames_are_rejected_without_breaking_following_chat_messages() {
+        let legacy_vision_lines = [
+            r#"{"type":"FacePersonPolicy","payload":{"person_id":"p1","name":"Alice"}}"#,
+            r#"{"type":"FaceMonitorPolicy","payload":{"target_device_id":"d1","enabled":true}}"#,
+            r#"{"type":"VisionPolicy","payload":{"target_device_id":"d1","enabled":true}}"#,
+            r#"{"type":"CameraFaceAlert","payload":{"alert_id":"ca1","person_name":"Alice"}}"#,
+            r#"{"type":"CameraFaceAlertFeedback","payload":{"alert_id":"ca1","result":"real"}}"#,
+        ];
+        for line in legacy_vision_lines {
+            assert!(
+                decode_frame(line).is_err(),
+                "legacy vision frame should not decode: {line}"
+            );
+        }
+
+        let chat = WireFrame::ChatMessage(ChatMessageFrame {
+            message_id: "chat-after-vision".to_string(),
+            conversation_id: "lan-room".to_string(),
+            sender_device_id: "peer-072".to_string(),
+            content: "hello after legacy vision".to_string(),
+            message_type: "text".to_string(),
+            file_meta: None,
+            encrypted: false,
+            nonce: None,
+            key_version: None,
+            simulation: None,
+            created_at: 200,
+        });
+        let encoded_chat = encode_frame(&chat).expect("chat frame should encode");
+        assert_eq!(decode_frame(&encoded_chat).expect("chat frame should decode"), chat);
     }
 }

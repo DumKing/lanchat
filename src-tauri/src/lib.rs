@@ -2,13 +2,12 @@ mod channel_crypto;
 mod debug_log;
 mod desktop_pet;
 mod desktop_pet_runtime;
-mod face_monitor;
 mod file_server;
 mod identity;
+mod legacy_vision;
 mod network;
 mod protocol;
 mod storage;
-pub mod vision;
 
 #[cfg(test)]
 mod desktop_pet_tests;
@@ -21,11 +20,6 @@ use desktop_pet::{
     ExternalPushConfig, PetPackageSource, PetResourceRoot, PetStatePlaybackConfig,
 };
 use desktop_pet_runtime::{DesktopPetController, DesktopPetRuntimeState};
-use face_monitor::{
-    dynamic_embedding_bytes, dynamic_embedding_from_bytes, embedding_bytes, FaceMatch,
-    FaceMonitorLocalSettings, FaceMonitorRuntime, FaceMonitorStatus, PersonTemplate,
-    ReferencePhotoCandidateAnalysis,
-};
 use file_server::{FileMeta, FileServer};
 use fs2::FileExt;
 use network::{local_ip_address, Network};
@@ -50,10 +44,9 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use storage::{
-    AdminNotificationRecord, CameraFaceAlertRecord, ChannelMember, ChannelMemberSeed, Conversation,
-    FaceMonitorPolicyRecord, FacePersonRecord, FacePersonSampleRecord, GameStatsRecord, Message,
-    MessageType, MinesweeperLeaderboardRecord, Peer, Profile, SimulationAudit, Storage,
-    VisionEmbeddingWrite, DEFAULT_GROUP_ID,
+    AdminNotificationRecord, ChannelMember, ChannelMemberSeed, Conversation, GameStatsRecord,
+    Message, MessageType, MinesweeperLeaderboardRecord, Peer, Profile, SimulationAudit, Storage,
+    DEFAULT_GROUP_ID,
 };
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItemBuilder, PredefinedMenuItem};
@@ -66,16 +59,6 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 use tauri_plugin_updater::UpdaterExt;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
-use vision::worker::{decode_raw_frame, encode_frame_as_jpeg, LatestFrameMailbox, VisionWorker};
-use vision::{
-    backend::backend_activation_reason_by_name,
-    model_manager::{
-        download_and_install, fetch_official_catalog, validate_installed_package,
-        VisionCatalogProfile,
-    },
-    runtime::VisionRuntimeState,
-    types::{VisionModelProfileSummary, VisionRuntimeDiagnostics, VisionRuntimeSnapshot},
-};
 
 #[cfg(target_os = "windows")]
 use winreg::enums::HKEY_CURRENT_USER;
@@ -406,7 +389,7 @@ async fn send_external_push_alert(
     post_external_push_webhook(&config.name, webhook, &payload).await
 }
 
-/// 钉钉/企业微信机器人 text 消息体，狼来了与人脸识别告警共用。
+/// 钉钉/企业微信机器人 text 消息体。
 fn external_push_payload(kind: &str, mention_all: bool, content: &str) -> serde_json::Value {
     if kind == "dingtalk" {
         serde_json::json!({
@@ -464,111 +447,6 @@ async fn post_external_push_webhook(
         }
     }
     Ok(())
-}
-
-/// 人物识别告警的推送文案：明确区分人脸确认和人体特征疑似命中。
-fn render_camera_face_push_text(frame: &protocol::CameraFaceAlertFrame) -> String {
-    let source_ip = frame.source_address.as_deref().unwrap_or("未知 IP");
-    let (title, action) = if frame.recognition_level == "suspected" {
-        ("人体特征告警", "通过人体特征疑似检测到")
-    } else {
-        ("人脸确认告警", "通过人脸确认检测到")
-    };
-    format!(
-        "[{title}] {}°C\n{} 【{}】 在【{}】附近游荡\n来源：{}（{}）",
-        frame.confidence,
-        action,
-        frame.person_name,
-        frame.source_nickname,
-        frame.source_nickname,
-        source_ip,
-    )
-}
-
-/// 人脸识别告警的独立外部推送：不走可信度阈值，不复用狼来了模板。
-async fn send_camera_face_external_push(
-    config: ExternalPushConfig,
-    frame: protocol::CameraFaceAlertFrame,
-) -> Result<(), String> {
-    if !config.enabled {
-        return Ok(());
-    }
-    let webhook = config.webhook.trim();
-    if webhook.is_empty() {
-        return Ok(());
-    }
-    if !webhook.starts_with("https://") {
-        return Err("外部推送机器人 Webhook 必须使用 https:// 地址".to_string());
-    }
-    let content = render_camera_face_push_text(&frame);
-    // 人物识别告警固定提醒全员；使用机器人协议字段，不把“@所有人”拼进正文。
-    let payload = external_push_payload(&config.kind, true, &content);
-    post_external_push_webhook(&config.name, webhook, &payload).await
-}
-
-#[cfg(test)]
-mod camera_face_push_tests {
-    use super::*;
-
-    #[test]
-    fn camera_face_push_text_names_person_and_source() {
-        let frame = protocol::CameraFaceAlertFrame {
-            alert_id: "alert-1".to_string(),
-            source_kind: "camera_face".to_string(),
-            source_device_id: "device-1".to_string(),
-            source_nickname: "监控机".to_string(),
-            source_address: Some("192.168.1.10".to_string()),
-            person_id: "person-1".to_string(),
-            person_name: "张三".to_string(),
-            confidence: 87,
-            recognition_level: "confirmed".to_string(),
-            face_confidence: Some(87),
-            body_confidence: None,
-            consecutive_hits: 2,
-            policy_version: 3,
-            created_at: 1_723_000_000_000,
-        };
-        let text = render_camera_face_push_text(&frame);
-        assert!(text.starts_with(
-            "[人脸确认告警] 87°C\n通过人脸确认检测到 【张三】 在【监控机】附近游荡\n"
-        ));
-        assert!(text.contains("来源：监控机（192.168.1.10）"));
-        assert!(!text.contains("@所有人"));
-        assert_eq!(
-            external_push_payload("wechat_work", true, &text)["text"]["mentioned_list"][0],
-            "@all"
-        );
-        assert_eq!(
-            external_push_payload("dingtalk", true, &text)["at"]["isAtAll"],
-            true
-        );
-    }
-
-    #[test]
-    fn camera_body_push_text_keeps_suspected_semantics() {
-        let frame = protocol::CameraFaceAlertFrame {
-            alert_id: "alert-body-1".to_string(),
-            source_kind: "camera_face".to_string(),
-            source_device_id: "device-1".to_string(),
-            source_nickname: "监控机".to_string(),
-            source_address: Some("192.168.1.10".to_string()),
-            person_id: "person-1".to_string(),
-            person_name: "张三".to_string(),
-            confidence: 76,
-            recognition_level: "suspected".to_string(),
-            face_confidence: None,
-            body_confidence: Some(76),
-            consecutive_hits: 2,
-            policy_version: 3,
-            created_at: 1_723_000_000_000,
-        };
-
-        let text = render_camera_face_push_text(&frame);
-
-        assert!(text.starts_with(
-            "[人体特征告警] 76°C\n通过人体特征疑似检测到 【张三】 在【监控机】附近游荡\n"
-        ));
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -687,13 +565,6 @@ struct AppState {
     desktop_pet_send_hotkey: Arc<Mutex<Option<Shortcut>>>,
     desktop_pet_stop_hotkey: Arc<Mutex<Option<Shortcut>>>,
     super_admin_session: Arc<Mutex<bool>>,
-    face_monitor: Arc<FaceMonitorRuntime>,
-    vision_mailbox: Arc<LatestFrameMailbox>,
-    vision_runtime: Arc<VisionRuntimeState>,
-    vision_model_catalog: Arc<Mutex<Vec<VisionCatalogProfile>>>,
-    vision_model_root: PathBuf,
-    // 由状态持有，确保应用生命周期内只有一个视觉推理 Worker。
-    _vision_worker: VisionWorker,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -767,8 +638,6 @@ fn ensure_full_client(state: &AppState, capability: &str) -> Result<(), String> 
 }
 
 const TRAY_NORMAL_ICON: &[u8] = include_bytes!("../icons/32x32.png");
-const BUILTIN_BASELINE_PROFILE_ID: &str = "baseline";
-const BUILTIN_BASELINE_PROFILE_VERSION: &str = "1.0.0";
 
 fn platform_info_value() -> PlatformInfo {
     PlatformInfo {
@@ -788,1349 +657,6 @@ fn get_platform_info() -> PlatformInfo {
     platform_info_value()
 }
 
-#[tauri::command]
-fn get_face_monitor_status(state: State<'_, AppState>) -> FaceMonitorStatus {
-    state.face_monitor.status()
-}
-
-#[tauri::command]
-fn get_vision_runtime_snapshot(state: State<'_, AppState>) -> VisionRuntimeSnapshot {
-    state.vision_runtime.snapshot()
-}
-
-#[tauri::command]
-fn set_vision_runtime_paused(
-    state: State<'_, AppState>,
-    paused: bool,
-) -> Result<VisionRuntimeSnapshot, String> {
-    if paused {
-        state.vision_runtime.pause_by_user();
-    } else {
-        state.vision_runtime.resume_by_user();
-    }
-    let persisted = state.vision_runtime.persisted_state();
-    state.storage.save_vision_runtime_state(&persisted)?;
-    Ok(persisted.snapshot)
-}
-
-#[tauri::command]
-fn update_face_monitor_local_settings(
-    state: State<'_, AppState>,
-    mut settings: FaceMonitorLocalSettings,
-) -> Result<FaceMonitorLocalSettings, String> {
-    settings = settings.normalized();
-    let profile = state.storage.get_or_create_profile()?;
-    if let Some(policy) = state
-        .storage
-        .effective_face_monitor_policy(&profile.device_id)?
-    {
-        let is_new_policy = policy.version > settings.applied_policy_version;
-        if is_new_policy || policy.settings_locked {
-            settings.face_min_confidence = policy.min_confidence;
-            settings.body_min_confidence = policy.body_min_confidence;
-            settings.sample_fps = policy.sample_fps;
-            settings.consecutive_hits = policy.consecutive_hits;
-        }
-        if is_new_policy {
-            settings.face_cooldown_seconds = policy.face_cooldown_seconds;
-            settings.body_cooldown_seconds = policy.body_cooldown_seconds;
-            settings.applied_policy_version = policy.version;
-        }
-    }
-    let saved = state.face_monitor.update_settings(settings);
-    if saved.enabled {
-        state.vision_runtime.resume_by_user();
-    } else {
-        state.vision_runtime.pause_by_user();
-    }
-    state
-        .vision_runtime
-        .mark_model_availability(state.face_monitor.status().model_ready);
-    state
-        .storage
-        .save_vision_runtime_state(&state.vision_runtime.persisted_state())?;
-    Ok(saved)
-}
-
-fn resolved_face_monitor_policy(
-    device_id: &str,
-    local: &FaceMonitorLocalSettings,
-    remote: Option<FaceMonitorPolicyRecord>,
-) -> FaceMonitorPolicyRecord {
-    let Some(mut policy) = remote else {
-        return FaceMonitorPolicyRecord {
-            target_device_id: device_id.to_string(),
-            min_confidence: local.face_min_confidence,
-            body_min_confidence: local.body_min_confidence,
-            sample_fps: local.sample_fps,
-            consecutive_hits: local.consecutive_hits,
-            cooldown_seconds: local.face_cooldown_seconds,
-            face_cooldown_seconds: local.face_cooldown_seconds,
-            body_cooldown_seconds: local.body_cooldown_seconds,
-            settings_locked: false,
-            version: local.applied_policy_version,
-            issued_by_device_id: "local".to_string(),
-            issued_by_nickname: "本机设置".to_string(),
-            issued_at: 0,
-        };
-    };
-    let remote_not_applied = policy.version > local.applied_policy_version;
-    if !policy.settings_locked && !remote_not_applied {
-        policy.min_confidence = local.face_min_confidence;
-        policy.body_min_confidence = local.body_min_confidence;
-        policy.sample_fps = local.sample_fps;
-        policy.consecutive_hits = local.consecutive_hits;
-    }
-    if !remote_not_applied {
-        // 冷却时间永远允许本机调整，不参与超管锁定。
-        policy.cooldown_seconds = local.face_cooldown_seconds;
-        policy.face_cooldown_seconds = local.face_cooldown_seconds;
-        policy.body_cooldown_seconds = local.body_cooldown_seconds;
-    }
-    policy
-}
-
-#[cfg(test)]
-mod face_monitor_policy_resolution_tests {
-    use super::*;
-
-    fn local_settings(applied_policy_version: i64) -> FaceMonitorLocalSettings {
-        FaceMonitorLocalSettings {
-            enabled: true,
-            face_recognition_enabled: true,
-            body_recognition_enabled: true,
-            device_id: None,
-            pause_during_call: false,
-            sample_fps: 3,
-            face_min_confidence: 61,
-            body_min_confidence: 71,
-            consecutive_hits: 2,
-            face_cooldown_seconds: 45,
-            body_cooldown_seconds: 75,
-            applied_policy_version,
-        }
-    }
-
-    fn remote_policy(settings_locked: bool) -> FaceMonitorPolicyRecord {
-        FaceMonitorPolicyRecord {
-            target_device_id: "device-a".to_string(),
-            min_confidence: 82,
-            body_min_confidence: 77,
-            sample_fps: 5,
-            consecutive_hits: 4,
-            cooldown_seconds: 120,
-            face_cooldown_seconds: 120,
-            body_cooldown_seconds: 180,
-            settings_locked,
-            version: 10,
-            issued_by_device_id: "admin".to_string(),
-            issued_by_nickname: "管理员".to_string(),
-            issued_at: 10,
-        }
-    }
-
-    #[test]
-    fn unlocked_applied_policy_allows_local_strategy_overrides() {
-        let resolved = resolved_face_monitor_policy(
-            "device-a",
-            &local_settings(10),
-            Some(remote_policy(false)),
-        );
-        assert_eq!(resolved.min_confidence, 61);
-        assert_eq!(resolved.body_min_confidence, 71);
-        assert_eq!(resolved.sample_fps, 3);
-        assert_eq!(resolved.consecutive_hits, 2);
-        assert_eq!(resolved.face_cooldown_seconds, 45);
-        assert_eq!(resolved.body_cooldown_seconds, 75);
-    }
-
-    #[test]
-    fn locked_policy_keeps_local_cooldown_editable() {
-        let resolved = resolved_face_monitor_policy(
-            "device-a",
-            &local_settings(10),
-            Some(remote_policy(true)),
-        );
-        assert_eq!(resolved.min_confidence, 82);
-        assert_eq!(resolved.body_min_confidence, 77);
-        assert_eq!(resolved.sample_fps, 5);
-        assert_eq!(resolved.consecutive_hits, 4);
-        assert_eq!(resolved.face_cooldown_seconds, 45);
-        assert_eq!(resolved.body_cooldown_seconds, 75);
-    }
-
-    #[test]
-    fn newer_remote_policy_is_applied_before_local_acknowledgement() {
-        let resolved = resolved_face_monitor_policy(
-            "device-a",
-            &local_settings(9),
-            Some(remote_policy(false)),
-        );
-        assert_eq!(resolved.min_confidence, 82);
-        assert_eq!(resolved.body_min_confidence, 77);
-        assert_eq!(resolved.sample_fps, 5);
-        assert_eq!(resolved.consecutive_hits, 4);
-        assert_eq!(resolved.face_cooldown_seconds, 120);
-        assert_eq!(resolved.body_cooldown_seconds, 180);
-    }
-}
-
-/// 旧识别器的兼容处理路径。
-///
-/// Raw 帧由专用 Worker 转为 JPEG 后进入这里，因此前端不再承担编码和大对象传输。
-async fn process_face_monitor_frame(
-    app: tauri::AppHandle,
-    state: &AppState,
-    bytes: &[u8],
-) -> Result<Option<CameraFaceAlertRecord>, String> {
-    if bytes.is_empty() {
-        return Ok(None);
-    }
-    let local_settings = state.face_monitor.settings();
-    if !local_settings.enabled
-        || (!local_settings.face_recognition_enabled && !local_settings.body_recognition_enabled)
-    {
-        state.face_monitor.prepare_match_frame(&[]);
-        return Ok(None);
-    }
-    // 对应识别模型未就绪或无可用录入人员时不产生任何告警事件与数据，
-    // 错误原因通过 get_face_monitor_status 由设置页展示。
-    let runtime_status = state.face_monitor.status();
-    let face_ready = local_settings.face_recognition_enabled && runtime_status.recognizer_ready;
-    let body_ready = local_settings.body_recognition_enabled
-        && runtime_status.person_detector_ready
-        && runtime_status.person_recognizer_ready;
-    if !face_ready && !body_ready {
-        return Ok(None);
-    }
-    let templates = load_recognition_templates(state)?;
-    if templates.is_empty() {
-        return Ok(None);
-    }
-    let Some(recognition) = state.face_monitor.recognize_frame(bytes, &templates)? else {
-        state.face_monitor.prepare_match_frame(&[]);
-        return Ok(None);
-    };
-    if recognition.matches.is_empty() {
-        state.face_monitor.prepare_match_frame(&[]);
-        return Ok(None);
-    }
-    let profile = state.storage.get_or_create_profile()?;
-    let remote_policy = state
-        .storage
-        .effective_face_monitor_policy(&profile.device_id)?;
-    let policy = resolved_face_monitor_policy(&profile.device_id, &local_settings, remote_policy);
-    let now = chrono::Utc::now().timestamp_millis();
-    let mut eligible: std::collections::HashMap<String, FaceMatch> =
-        std::collections::HashMap::new();
-    for matched in recognition.matches.into_iter().filter(|item| {
-        let enabled = if item.recognition_level == "suspected" {
-            local_settings.body_recognition_enabled
-        } else {
-            local_settings.face_recognition_enabled
-        };
-        let min_confidence = if item.recognition_level == "suspected" {
-            policy.body_min_confidence
-        } else {
-            policy.min_confidence
-        };
-        enabled && item.confidence >= min_confidence
-    }) {
-        eligible
-            .entry(matched.person_id.clone())
-            .and_modify(|current| {
-                let matched_rank = if matched.recognition_level == "confirmed" {
-                    2
-                } else {
-                    1
-                };
-                let current_rank = if current.recognition_level == "confirmed" {
-                    2
-                } else {
-                    1
-                };
-                if matched_rank > current_rank
-                    || (matched_rank == current_rank && matched.confidence > current.confidence)
-                {
-                    *current = matched.clone();
-                }
-            })
-            .or_insert(matched);
-    }
-    let candidate_keys = eligible
-        .values()
-        .map(|matched| {
-            format!(
-                "camera-person:{}:{}",
-                matched.recognition_level, matched.person_id
-            )
-        })
-        .collect::<Vec<_>>();
-    state.face_monitor.prepare_match_frame(&candidate_keys);
-    let mut first_record = None;
-    for matched in eligible.into_values() {
-        let min_confidence = if matched.recognition_level == "suspected" {
-            policy.body_min_confidence
-        } else {
-            policy.min_confidence
-        };
-        let cooldown_seconds = if matched.recognition_level == "suspected" {
-            policy.body_cooldown_seconds
-        } else {
-            policy.face_cooldown_seconds
-        };
-        let gate_key = format!(
-            "camera-person:{}:{}",
-            matched.recognition_level, matched.person_id
-        );
-        if !state.face_monitor.accept_match(
-            &gate_key,
-            matched.confidence,
-            min_confidence,
-            policy.consecutive_hits,
-            cooldown_seconds,
-            now,
-        ) {
-            continue;
-        }
-        let record =
-            publish_camera_face_alert(app.clone(), state, &profile, &policy, &matched, now).await?;
-        if first_record.is_none() {
-            first_record = Some(record);
-        }
-    }
-    Ok(first_record)
-}
-
-/// 旧版 JPEG 接口保留到兼容切换完成，内部与新 Worker 共用同一套识别逻辑。
-#[tauri::command]
-async fn submit_face_monitor_frame(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    bytes: Vec<u8>,
-    width: u32,
-    height: u32,
-) -> Result<Option<CameraFaceAlertRecord>, String> {
-    let _ = (width, height);
-    process_face_monitor_frame(app, &state, &bytes).await
-}
-
-/// 新视觉运行时的轻量入口：仅验证二进制 Envelope 并覆盖上一帧。
-/// 真正推理由专用 Worker 消费该邮箱，命令线程不执行模型与数据库读取。
-#[tauri::command]
-fn submit_vision_frame_raw(state: State<'_, AppState>, frame: Vec<u8>) -> Result<(), String> {
-    let frame = decode_raw_frame(&frame)?;
-    state
-        .vision_runtime
-        .mark_model_availability(state.face_monitor.status().model_ready);
-    state.vision_mailbox.submit(frame);
-    state.vision_runtime.record_frame_accepted(
-        state.vision_mailbox.dropped_frames(),
-        state.vision_mailbox.queue_depth(),
-        state.vision_mailbox.pending_frame_bytes(),
-        state.vision_mailbox.stream_reset_count(),
-    );
-    Ok(())
-}
-
-#[tauri::command]
-fn get_vision_runtime_diagnostics(state: State<'_, AppState>) -> VisionRuntimeDiagnostics {
-    state.vision_runtime.diagnostics()
-}
-
-fn vision_model_profiles(state: &AppState) -> Result<Vec<VisionModelProfileSummary>, String> {
-    // 模型中心展示的是下次启动会采用的已选模型，而不是仍在本次进程内运行的旧会话。
-    // 切回 baseline 会清空下载模型的 active 标记，因此这里以持久化选择为准。
-    let builtin_selected = state.storage.active_vision_model_install_path()?.is_none();
-    let mut profiles = state.storage.list_vision_model_profiles()?;
-    profiles.insert(
-        0,
-        VisionModelProfileSummary {
-            profile_id: BUILTIN_BASELINE_PROFILE_ID.to_string(),
-            profile_version: BUILTIN_BASELINE_PROFILE_VERSION.to_string(),
-            display_name: "内置基础模型".to_string(),
-            tier: "low_resource".to_string(),
-            inference_engine: Some("onnxruntime".to_string()),
-            face_engine: Some("sface".to_string()),
-            person_re_id_engine: Some("youtureid".to_string()),
-            installed: state.face_monitor.status().model_assets_ready,
-            active: builtin_selected,
-            compatible: state.face_monitor.status().model_assets_ready,
-            compatibility_reason: state.face_monitor.status().last_error,
-            downloadable: false,
-            package_size_bytes: 0,
-            restart_required: false,
-            recommended_settings: None,
-        },
-    );
-    let catalog = state
-        .vision_model_catalog
-        .lock()
-        .map_err(|_| "视觉模型目录状态不可用".to_string())?
-        .clone();
-    for summary in &mut profiles {
-        if let Some(profile) = catalog.iter().find(|profile| {
-            profile.profile_id == summary.profile_id
-                && profile.profile_version == summary.profile_version
-        }) {
-            apply_catalog_stack_summary(summary, profile);
-        }
-    }
-    for profile in catalog {
-        if profiles.iter().any(|item| {
-            item.profile_id == profile.profile_id && item.profile_version == profile.profile_version
-        }) {
-            continue;
-        }
-        let mut summary = VisionModelProfileSummary {
-            profile_id: profile.profile_id.clone(),
-            profile_version: profile.profile_version.clone(),
-            display_name: profile.display_name.clone(),
-            tier: profile.tier.clone(),
-            inference_engine: profile
-                .model_stack
-                .as_ref()
-                .map(|stack| stack.inference_engine.clone()),
-            face_engine: profile
-                .model_stack
-                .as_ref()
-                .map(|stack| stack.face_engine.clone()),
-            person_re_id_engine: profile
-                .model_stack
-                .as_ref()
-                .map(|stack| stack.person_re_id_engine.clone()),
-            installed: false,
-            active: false,
-            compatible: true,
-            compatibility_reason: None,
-            downloadable: true,
-            package_size_bytes: profile.package_size_bytes,
-            restart_required: true,
-            recommended_settings: profile.recommended_settings.clone(),
-        };
-        apply_catalog_stack_summary(&mut summary, &profile);
-        profiles.push(summary);
-    }
-    Ok(profiles)
-}
-
-fn apply_catalog_stack_summary(
-    summary: &mut VisionModelProfileSummary,
-    profile: &VisionCatalogProfile,
-) {
-    let Some(stack) = &profile.model_stack else {
-        return;
-    };
-    summary.inference_engine = Some(stack.inference_engine.clone());
-    summary.face_engine = Some(stack.face_engine.clone());
-    summary.person_re_id_engine = Some(stack.person_re_id_engine.clone());
-    if let Some(reason) = backend_activation_reason_by_name(&stack.inference_engine) {
-        summary.compatible = false;
-        summary.compatibility_reason = Some(reason.to_string());
-    }
-}
-
-#[tauri::command]
-fn list_vision_model_profiles(
-    state: State<'_, AppState>,
-) -> Result<Vec<VisionModelProfileSummary>, String> {
-    vision_model_profiles(&state)
-}
-
-#[tauri::command]
-async fn refresh_vision_model_catalog(
-    state: State<'_, AppState>,
-) -> Result<Vec<VisionModelProfileSummary>, String> {
-    let catalog = fetch_official_catalog(&update_http_client()).await?;
-    let mut target = state
-        .vision_model_catalog
-        .lock()
-        .map_err(|_| "视觉模型目录状态不可用".to_string())?;
-    *target = catalog.profiles;
-    drop(target);
-    vision_model_profiles(&state)
-}
-
-#[tauri::command]
-async fn install_vision_model_profile(
-    state: State<'_, AppState>,
-    profile_id: String,
-    profile_version: String,
-) -> Result<Vec<VisionModelProfileSummary>, String> {
-    let profile = state
-        .vision_model_catalog
-        .lock()
-        .map_err(|_| "视觉模型目录状态不可用".to_string())?
-        .iter()
-        .find(|item| item.profile_id == profile_id && item.profile_version == profile_version)
-        .cloned()
-        .ok_or_else(|| "VISION_MODEL_PROFILE_NOT_IN_CATALOG".to_string())?;
-    let installed =
-        download_and_install(&update_http_client(), &profile, &state.vision_model_root).await?;
-    let summary = VisionModelProfileSummary {
-        profile_id: installed.profile.profile_id.clone(),
-        profile_version: installed.profile.profile_version.clone(),
-        display_name: installed.profile.display_name.clone(),
-        tier: installed.profile.tier.clone(),
-        inference_engine: installed
-            .profile
-            .model_stack
-            .as_ref()
-            .map(|stack| stack.inference_engine.clone()),
-        face_engine: installed
-            .profile
-            .model_stack
-            .as_ref()
-            .map(|stack| stack.face_engine.clone()),
-        person_re_id_engine: installed
-            .profile
-            .model_stack
-            .as_ref()
-            .map(|stack| stack.person_re_id_engine.clone()),
-        installed: true,
-        active: false,
-        compatible: true,
-        compatibility_reason: None,
-        downloadable: true,
-        package_size_bytes: installed.bytes,
-        restart_required: true,
-        recommended_settings: installed.profile.recommended_settings.clone(),
-    };
-    state.storage.upsert_vision_model_profile(
-        &summary,
-        &installed.manifest_json,
-        &installed.install_dir,
-    )?;
-    vision_model_profiles(&state)
-}
-
-#[tauri::command]
-fn uninstall_vision_model_profile(
-    state: State<'_, AppState>,
-    profile_id: String,
-    profile_version: String,
-) -> Result<Vec<VisionModelProfileSummary>, String> {
-    let install_dir = state
-        .storage
-        .remove_vision_model_profile(&profile_id, &profile_version)?;
-    if !install_dir.starts_with(&state.vision_model_root) {
-        return Err("VISION_MODEL_INSTALL_PATH_INVALID".to_string());
-    }
-    if install_dir.exists() {
-        std::fs::remove_dir_all(&install_dir)
-            .map_err(|error| format!("删除视觉模型文件失败：{error}"))?;
-    }
-    vision_model_profiles(&state)
-}
-
-#[tauri::command]
-fn activate_vision_model_profile(
-    state: State<'_, AppState>,
-    profile_id: String,
-    profile_version: String,
-) -> Result<Vec<VisionModelProfileSummary>, String> {
-    if profile_id.trim() == BUILTIN_BASELINE_PROFILE_ID {
-        state.storage.activate_builtin_vision_model_profile()?;
-        return vision_model_profiles(&state);
-    }
-    let install_dir = state
-        .storage
-        .vision_model_install_path(&profile_id, &profile_version)?;
-    let package = validate_installed_package(&install_dir)?;
-    if package.profile_id != profile_id || package.profile_version != profile_version {
-        return Err("VISION_PACKAGE_PROFILE_MISMATCH".to_string());
-    }
-    let profile = state
-        .vision_model_catalog
-        .lock()
-        .map_err(|_| "视觉模型目录状态不可用".to_string())?
-        .iter()
-        .find(|item| item.profile_id == profile_id && item.profile_version == profile_version)
-        .cloned();
-    if let Some(profile) = profile {
-        if let Some(stack) = profile.model_stack {
-            if let Some(reason) = backend_activation_reason_by_name(&stack.inference_engine) {
-                return Err(reason.to_string());
-            }
-        }
-    }
-    FaceMonitorRuntime::validate_candidate_model_dir(&install_dir.join("object-models"))?;
-    state
-        .storage
-        .activate_vision_model_profile(&profile_id, &profile_version)?;
-    vision_model_profiles(&state)
-}
-
-/// 运行时模型身份与每种模态的向量空间绑定。空间名是特征可比性的硬边界。
-fn ensure_active_embedding_spaces(state: &AppState) -> Result<(String, String), String> {
-    let face_embedding_space_id = state.face_monitor.face_embedding_space_id();
-    let body_embedding_space_id = state.face_monitor.body_embedding_space_id();
-    let runtime_status = state.face_monitor.status();
-    let profile_id = runtime_status
-        .model_profile_id
-        .clone()
-        .unwrap_or_else(|| "legacy".to_string());
-    let profile_version = runtime_status
-        .model_version
-        .clone()
-        .unwrap_or_else(|| "unknown".to_string());
-    state.storage.ensure_vision_embedding_space(
-        &face_embedding_space_id,
-        &profile_id,
-        &profile_version,
-        "face",
-        &serde_json::json!({
-            "embeddingSpaceId": face_embedding_space_id,
-            "modality": "face",
-        })
-        .to_string(),
-    )?;
-    state.storage.ensure_vision_embedding_space(
-        &body_embedding_space_id,
-        &profile_id,
-        &profile_version,
-        "body",
-        &serde_json::json!({
-            "embeddingSpaceId": body_embedding_space_id,
-            "modality": "body",
-        })
-        .to_string(),
-    )?;
-    Ok((face_embedding_space_id, body_embedding_space_id))
-}
-
-/// 加载启用中录入人员的特征模板。V5 特征库按模型空间隔离，旧样本表仅用于兼容迁移。
-fn load_recognition_templates(state: &AppState) -> Result<Vec<PersonTemplate>, String> {
-    let (face_embedding_space_id, body_embedding_space_id) = ensure_active_embedding_spaces(state)?;
-    let mut templates = Vec::new();
-    let face_embedding_dimension = state.face_monitor.face_embedding_dimension();
-    let person_reid_dimension = state.face_monitor.person_reid_embedding_dimension();
-    for person in state.storage.list_face_people()? {
-        if !person.enabled || person.deleted_at.is_some() {
-            continue;
-        }
-        let mut face_embeddings = state
-            .storage
-            .list_person_vision_embeddings(&person.person_id, &face_embedding_space_id, "face")?
-            .into_iter()
-            .filter(|embedding| embedding.vector.len() == face_embedding_dimension)
-            .map(|embedding| embedding.vector)
-            .collect::<Vec<_>>();
-        let mut body_embeddings = state
-            .storage
-            .list_person_vision_embeddings(&person.person_id, &body_embedding_space_id, "body")?
-            .into_iter()
-            .filter(|embedding| embedding.vector.len() == person_reid_dimension)
-            .map(|embedding| embedding.vector)
-            .collect::<Vec<_>>();
-        let needs_face_embeddings = face_embeddings.is_empty();
-        let needs_body_embeddings = body_embeddings.is_empty();
-        if !needs_face_embeddings && !needs_body_embeddings {
-            templates.push(PersonTemplate {
-                person_id: person.person_id,
-                display_name: person.display_name,
-                face_embeddings,
-                body_embeddings,
-            });
-            continue;
-        }
-        let mut samples = state.storage.list_face_person_samples(&person.person_id)?;
-        // 旧版本的一张参考照片在首次读取时自动迁为一条样本，已有人员无需重新录入。
-        if samples.is_empty() {
-            if let Some(photo_url) = person.photo_url.clone() {
-                samples.push(FacePersonSampleRecord {
-                    sample_id: format!("{}-legacy", person.person_id),
-                    person_id: person.person_id.clone(),
-                    photo_url,
-                    photo_sha256: person.photo_sha256.clone(),
-                    embedding: person.embedding.clone(),
-                    embedding_model_version: person.embedding_model_version.clone(),
-                    body_embedding: None,
-                    body_embedding_model_version: None,
-                });
-            }
-        }
-        let mut refreshed_samples = Vec::new();
-        let mut samples_dirty = false;
-        for mut sample in samples {
-            let bytes = std::fs::read(&sample.photo_url).ok();
-            let face_embedding = if needs_face_embeddings {
-                let cached = if sample.embedding_model_version.as_deref()
-                    == Some(face_embedding_space_id.as_str())
-                {
-                    sample.embedding.as_deref().and_then(|value| {
-                        dynamic_embedding_from_bytes(value, face_embedding_dimension).ok()
-                    })
-                } else {
-                    None
-                };
-                cached.or_else(|| {
-                    let generated = bytes.as_deref().and_then(|value| {
-                        state.face_monitor.embedding_from_photo_bytes(value).ok()
-                    });
-                    if generated.is_some() {
-                        samples_dirty = true;
-                    }
-                    generated
-                })
-            } else {
-                None
-            };
-            let body_embedding = if needs_body_embeddings {
-                let cached = if sample.body_embedding_model_version.as_deref()
-                    == Some(body_embedding_space_id.as_str())
-                {
-                    sample.body_embedding.as_deref().and_then(|value| {
-                        dynamic_embedding_from_bytes(value, person_reid_dimension).ok()
-                    })
-                } else {
-                    None
-                };
-                cached.or_else(|| {
-                    let generated = bytes.as_deref().and_then(|value| {
-                        state
-                            .face_monitor
-                            .body_embedding_from_photo_bytes(value)
-                            .ok()
-                    });
-                    if generated.is_some() {
-                        samples_dirty = true;
-                    }
-                    generated
-                })
-            } else {
-                None
-            };
-            if needs_body_embeddings && body_embedding.is_none() && sample.body_embedding.is_some()
-            {
-                sample.body_embedding = None;
-                sample.body_embedding_model_version = None;
-                samples_dirty = true;
-            }
-            if let Some(embedding) = face_embedding {
-                sample.embedding = Some(embedding_bytes(&embedding));
-                sample.embedding_model_version = Some(face_embedding_space_id.clone());
-                face_embeddings.push(embedding);
-            }
-            if let Some(embedding) = body_embedding {
-                sample.body_embedding = Some(dynamic_embedding_bytes(&embedding));
-                sample.body_embedding_model_version = Some(body_embedding_space_id.clone());
-                body_embeddings.push(embedding);
-            }
-            if sample.embedding.is_none() && sample.body_embedding.is_none() {
-                continue;
-            }
-            refreshed_samples.push(sample);
-        }
-        if needs_face_embeddings && !face_embeddings.is_empty() {
-            let writes = face_embeddings
-                .iter()
-                .map(|embedding| VisionEmbeddingWrite::new(embedding.to_vec(), 1.0))
-                .collect::<Vec<_>>();
-            state.storage.replace_person_vision_embeddings(
-                &person.person_id,
-                &face_embedding_space_id,
-                "face",
-                &writes,
-            )?;
-        }
-        if needs_body_embeddings && !body_embeddings.is_empty() {
-            let writes = body_embeddings
-                .iter()
-                .cloned()
-                .map(|embedding| VisionEmbeddingWrite::new(embedding, 1.0))
-                .collect::<Vec<_>>();
-            state.storage.replace_person_vision_embeddings(
-                &person.person_id,
-                &body_embedding_space_id,
-                "body",
-                &writes,
-            )?;
-        }
-        if !refreshed_samples.is_empty() {
-            if samples_dirty || person.sample_count == 0 {
-                state
-                    .storage
-                    .replace_face_person_samples(&person.person_id, &refreshed_samples)
-                    .ok();
-                let first_face = refreshed_samples
-                    .iter()
-                    .find_map(|sample| sample.embedding.clone());
-                state
-                    .storage
-                    .update_face_person_embedding(
-                        &person.person_id,
-                        first_face,
-                        Some(face_embedding_space_id.clone()),
-                    )
-                    .ok();
-            }
-        }
-        if !face_embeddings.is_empty() || !body_embeddings.is_empty() {
-            templates.push(PersonTemplate {
-                person_id: person.person_id,
-                display_name: person.display_name,
-                face_embeddings,
-                body_embeddings,
-            });
-        } else if refreshed_samples.is_empty() {
-            state
-                .storage
-                .update_face_person_embedding(&person.person_id, None, None)
-                .ok();
-        }
-    }
-    Ok(templates)
-}
-
-#[tauri::command]
-fn list_face_people(state: State<'_, AppState>) -> Result<Vec<FacePersonRecord>, String> {
-    let mut people = state.storage.list_face_people()?;
-    // 人员库是本机持久资料，不能因为当前模型未安装、正在切换或运行时不可用而
-    // 整体不可见。当前激活模型空间的覆盖数只是增强信息，取不到时保留为 0。
-    if let Ok((face_embedding_space_id, body_embedding_space_id)) =
-        ensure_active_embedding_spaces(&state)
-    {
-        for person in &mut people {
-            person.active_face_embedding_count = state
-                .storage
-                .list_person_vision_embeddings(&person.person_id, &face_embedding_space_id, "face")
-                .map(|items| items.len().min(u32::MAX as usize) as u32)
-                .unwrap_or(0);
-            person.active_body_embedding_count = state
-                .storage
-                .list_person_vision_embeddings(&person.person_id, &body_embedding_space_id, "body")
-                .map(|items| items.len().min(u32::MAX as usize) as u32)
-                .unwrap_or(0);
-        }
-    }
-    Ok(people)
-}
-
-#[tauri::command]
-fn delete_face_person_local(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    person_id: String,
-) -> Result<(), String> {
-    let samples = state.storage.list_face_person_samples(person_id.trim())?;
-    state.storage.delete_face_person_local(person_id.trim())?;
-    let reference_root = app
-        .path()
-        .app_data_dir()
-        .map_err(|err| format!("读取应用数据目录失败：{err}"))?
-        .join("face-reference-uploads");
-    let reference_root = std::fs::canonicalize(&reference_root).ok();
-    for sample in samples {
-        let path = std::path::PathBuf::from(sample.photo_url);
-        let can_remove = match (reference_root.as_ref(), std::fs::canonicalize(&path).ok()) {
-            (Some(root), Some(candidate)) => candidate.starts_with(root),
-            _ => false,
-        };
-        if can_remove {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-    Ok(())
-}
-
-#[tauri::command]
-fn delete_local_face_person_reference_photo(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    person_id: String,
-    photo_path: String,
-) -> Result<FacePersonRecord, String> {
-    let person_id = person_id.trim();
-    let photo_path = photo_path.trim();
-    if person_id.is_empty() || photo_path.is_empty() {
-        return Err("VISION_REFERENCE_IMAGE_INVALID".to_string());
-    }
-    let remaining = state
-        .storage
-        .remove_face_person_sample(person_id, photo_path)?;
-    let (face_embedding_space_id, body_embedding_space_id) =
-        ensure_active_embedding_spaces(&state)?;
-    let mut face_writes = Vec::new();
-    let mut body_writes = Vec::new();
-    for sample in &remaining {
-        let bytes = std::fs::read(&sample.photo_url)
-            .map_err(|error| format!("读取保留参考照片失败：{error}"))?;
-        let analysis = state.face_monitor.analyze_reference_photo(&bytes)?;
-        if let Ok(embedding) = state.face_monitor.embedding_from_photo_bytes(&bytes) {
-            face_writes.push(VisionEmbeddingWrite::new(
-                embedding.to_vec(),
-                analysis.face_quality_score.unwrap_or(0.8),
-            ));
-        }
-        if let Ok(embedding) = state.face_monitor.body_embedding_from_photo_bytes(&bytes) {
-            body_writes.push(VisionEmbeddingWrite::new(
-                embedding,
-                analysis.body_quality_score.unwrap_or(0.7),
-            ));
-        }
-    }
-    state.storage.replace_person_vision_embeddings(
-        person_id,
-        &face_embedding_space_id,
-        "face",
-        &face_writes,
-    )?;
-    state.storage.replace_person_vision_embeddings(
-        person_id,
-        &body_embedding_space_id,
-        "body",
-        &body_writes,
-    )?;
-    let reference_root = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| format!("读取应用数据目录失败：{error}"))?
-        .join("face-reference-uploads");
-    if let (Ok(root), Ok(candidate)) = (
-        std::fs::canonicalize(&reference_root),
-        std::fs::canonicalize(photo_path),
-    ) {
-        if candidate.starts_with(root) {
-            let _ = std::fs::remove_file(candidate);
-        }
-    }
-    state
-        .storage
-        .list_face_people()?
-        .into_iter()
-        .find(|person| person.person_id == person_id)
-        .ok_or_else(|| "删除参考照片后无法读取人员".to_string())
-}
-
-#[tauri::command]
-fn analyze_face_reference_photo_candidates(
-    state: State<'_, AppState>,
-    bytes: Vec<u8>,
-) -> Result<ReferencePhotoCandidateAnalysis, String> {
-    if bytes.is_empty() {
-        return Err("参考照片内容为空".to_string());
-    }
-    state
-        .face_monitor
-        .analyze_reference_photo_candidates(&bytes)
-}
-
-#[tauri::command]
-fn save_face_reference_photo(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    bytes: Vec<u8>,
-    candidate_id: Option<String>,
-) -> Result<String, String> {
-    if bytes.is_empty() {
-        return Err("参考照片内容为空".to_string());
-    }
-    let cropped = state
-        .face_monitor
-        .crop_reference_photo_candidate(&bytes, candidate_id.as_deref())?;
-    let root = app
-        .path()
-        .app_data_dir()
-        .map_err(|err| format!("读取应用数据目录失败：{err}"))?
-        .join("face-reference-uploads");
-    std::fs::create_dir_all(&root).map_err(|err| format!("创建参考照片目录失败：{err}"))?;
-    let path = root.join(format!("{}.jpg", Uuid::new_v4()));
-    std::fs::write(&path, cropped).map_err(|err| format!("保存参考照片失败：{err}"))?;
-    Ok(path.to_string_lossy().to_string())
-}
-
-#[tauri::command]
-fn create_local_face_person(
-    state: State<'_, AppState>,
-    person_id: String,
-    display_name: String,
-    photo_paths: Vec<String>,
-) -> Result<FacePersonRecord, String> {
-    let profile = state.storage.get_or_create_profile()?;
-    let person_id = person_id.trim();
-    let display_name = display_name.trim();
-    let photo_paths = photo_paths
-        .into_iter()
-        .filter(|path| !path.trim().is_empty())
-        .take(vision::storage::MAX_REFERENCE_IMAGES)
-        .collect::<Vec<_>>();
-    if person_id.is_empty() || display_name.is_empty() {
-        return Err("请填写人员名称并提供参考照片".to_string());
-    }
-    vision::storage::validate_new_reference_image_count(photo_paths.len()).map_err(|_| {
-        format!(
-            "请提供 {} 至 {} 张参考照片",
-            vision::storage::MIN_REFERENCE_IMAGES,
-            vision::storage::MAX_REFERENCE_IMAGES
-        )
-    })?;
-    if !state.face_monitor.status().recognizer_ready {
-        return Err("识别模型未安装，暂时无法录入识别人员".to_string());
-    }
-    let (face_embedding_space_id, body_embedding_space_id) =
-        ensure_active_embedding_spaces(&state)?;
-    let mut samples = Vec::new();
-    let mut face_writes = Vec::new();
-    let mut body_writes = Vec::new();
-    for photo_path in &photo_paths {
-        let bytes = std::fs::read(photo_path).map_err(|err| format!("读取参考照片失败：{err}"))?;
-        image::load_from_memory(&bytes).map_err(|err| format!("参考照片无法解码：{err}"))?;
-        let analysis = state.face_monitor.analyze_reference_photo(&bytes)?;
-        let face_embedding = state.face_monitor.embedding_from_photo_bytes(&bytes).ok();
-        let body_embedding = state
-            .face_monitor
-            .body_embedding_from_photo_bytes(&bytes)
-            .ok();
-        if face_embedding.is_none() && body_embedding.is_none() {
-            return Err("参考照片中未检测到可用的人脸或人物".to_string());
-        }
-        if let Some(embedding) = face_embedding.as_ref() {
-            face_writes.push(VisionEmbeddingWrite::new(
-                embedding.to_vec(),
-                analysis.face_quality_score.unwrap_or(0.8),
-            ));
-        }
-        if let Some(embedding) = body_embedding.as_ref() {
-            body_writes.push(VisionEmbeddingWrite::new(
-                embedding.clone(),
-                analysis.body_quality_score.unwrap_or(0.7),
-            ));
-        }
-        samples.push(FacePersonSampleRecord {
-            sample_id: Uuid::new_v4().to_string(),
-            person_id: person_id.to_string(),
-            photo_url: photo_path.clone(),
-            photo_sha256: Some(hex::encode(sha2::Sha256::digest(&bytes))),
-            embedding: face_embedding.as_ref().map(|value| embedding_bytes(value)),
-            embedding_model_version: face_embedding
-                .as_ref()
-                .map(|_| face_embedding_space_id.clone()),
-            body_embedding: body_embedding
-                .as_ref()
-                .map(|value| dynamic_embedding_bytes(value)),
-            body_embedding_model_version: body_embedding
-                .as_ref()
-                .map(|_| body_embedding_space_id.clone()),
-        });
-    }
-    let record = state
-        .storage
-        .upsert_face_person(&protocol::FacePersonPolicyFrame {
-            person_id: person_id.to_string(),
-            display_name: display_name.to_string(),
-            photo_url: Some(photo_paths[0].clone()),
-            photo_urls: vec![],
-            photo_sha256: samples[0].photo_sha256.clone(),
-            expires_at: None,
-            enabled: true,
-            photo_sha256s: vec![],
-            version: chrono::Utc::now().timestamp_millis(),
-            action: "upsert".to_string(),
-            issued_by_device_id: profile.device_id,
-            issued_by_nickname: "本机录入".to_string(),
-            issued_at: chrono::Utc::now().timestamp_millis(),
-        })?;
-    state
-        .storage
-        .replace_face_person_samples(&record.person_id, &samples)?;
-    if !face_writes.is_empty() {
-        state.storage.replace_person_vision_embeddings(
-            &record.person_id,
-            &face_embedding_space_id,
-            "face",
-            &face_writes,
-        )?;
-    }
-    if !body_writes.is_empty() {
-        state.storage.replace_person_vision_embeddings(
-            &record.person_id,
-            &body_embedding_space_id,
-            "body",
-            &body_writes,
-        )?;
-    }
-    state.storage.update_face_person_embedding(
-        &record.person_id,
-        samples[0].embedding.clone(),
-        Some(face_embedding_space_id),
-    )?;
-    state
-        .storage
-        .list_face_people()?
-        .into_iter()
-        .find(|person| person.person_id == record.person_id)
-        .ok_or_else(|| "保存人员样本后无法读取人员".to_string())
-}
-
-#[tauri::command]
-fn get_effective_face_monitor_policy(
-    state: State<'_, AppState>,
-) -> Result<Option<FaceMonitorPolicyRecord>, String> {
-    let profile = state.storage.get_or_create_profile()?;
-    let remote = state
-        .storage
-        .effective_face_monitor_policy(&profile.device_id)?;
-    Ok(Some(resolved_face_monitor_policy(
-        &profile.device_id,
-        &state.face_monitor.settings(),
-        remote,
-    )))
-}
-
-#[tauri::command]
-fn list_camera_face_alerts(
-    state: State<'_, AppState>,
-) -> Result<Vec<CameraFaceAlertRecord>, String> {
-    let profile = state.storage.get_or_create_profile()?;
-    state
-        .storage
-        .list_camera_face_alerts_for_responder(100, &profile.device_id)
-}
-
-#[tauri::command]
-fn clear_camera_face_alerts(state: State<'_, AppState>) -> Result<(), String> {
-    state.storage.clear_camera_face_alerts()
-}
-
-#[tauri::command]
-async fn send_camera_face_alert_feedback(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    alert_id: String,
-    source_device_id: String,
-    result: String,
-) -> Result<CameraFaceAlertRecord, String> {
-    let result = result.trim().to_ascii_lowercase();
-    if !matches!(result.as_str(), "real" | "false") {
-        return Err("反馈结果无效".to_string());
-    }
-    let profile = state.storage.get_or_create_profile()?;
-    let frame = protocol::CameraFaceAlertFeedbackFrame {
-        alert_id,
-        source_device_id,
-        responder_device_id: profile.device_id,
-        responder_nickname: profile.nickname,
-        result,
-        created_at: chrono::Utc::now().timestamp_millis(),
-    };
-    let mut record = state.storage.upsert_camera_face_alert_feedback(&frame)?;
-    record.local_feedback = Some(frame.result.clone());
-    state
-        .network
-        .broadcast_camera_face_alert_feedback(app.clone(), frame)
-        .await?;
-    app.emit("camera_face_alert_feedback_received", &record)
-        .ok();
-    Ok(record)
-}
-
-/// 识别命中后发布具名告警：落库、局域网广播、通知前端，与狼来了告警链路完全分离。
-async fn publish_camera_face_alert(
-    app: tauri::AppHandle,
-    state: &AppState,
-    profile: &storage::Profile,
-    policy: &FaceMonitorPolicyRecord,
-    matched: &FaceMatch,
-    now: i64,
-) -> Result<CameraFaceAlertRecord, String> {
-    let frame = protocol::CameraFaceAlertFrame {
-        // 保留旧来源值，确保旧客户端仍能接收；识别分级由 recognition_level 表达。
-        alert_id: Uuid::new_v4().to_string(),
-        source_kind: "camera_face".to_string(),
-        source_device_id: profile.device_id.clone(),
-        source_nickname: profile.nickname.clone(),
-        source_address: Some(local_ip_address()),
-        person_id: matched.person_id.clone(),
-        person_name: matched.display_name.clone(),
-        confidence: matched.confidence,
-        recognition_level: matched.recognition_level.clone(),
-        face_confidence: matched.face_confidence,
-        body_confidence: matched.body_confidence,
-        consecutive_hits: policy.consecutive_hits,
-        policy_version: policy.version,
-        created_at: now,
-    };
-    let record = state.storage.upsert_camera_face_alert(&frame)?;
-    state
-        .network
-        .broadcast_camera_face_alert(app.clone(), frame.clone())
-        .await?;
-    app.emit("camera_face_alert_received", &record).ok();
-    // 人脸识别告警的独立外部推送：不走可信度阈值，只在产生端执行。
-    let settings = state.desktop_pet.settings();
-    if settings.external_push_enabled {
-        for config in settings
-            .external_push_configs
-            .into_iter()
-            .filter(|item| item.enabled && !item.webhook.trim().is_empty())
-        {
-            let notify_frame = frame.clone();
-            tauri::async_runtime::spawn(async move {
-                if let Err(error) = send_camera_face_external_push(config, notify_frame).await {
-                    eprintln!("{error}");
-                }
-            });
-        }
-    }
-    Ok(record)
-}
-
-#[tauri::command]
-async fn send_face_monitor_policy(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    target_device_id: String,
-    min_confidence: u8,
-    body_min_confidence: u8,
-    sample_fps: u8,
-    consecutive_hits: u8,
-    face_cooldown_seconds: u32,
-    body_cooldown_seconds: u32,
-    settings_locked: bool,
-    version: i64,
-) -> Result<FaceMonitorPolicyRecord, String> {
-    ensure_super_admin_session(&state)?;
-    let target = target_device_id.trim();
-    if target.is_empty() {
-        return Err("请选择策略接收设备".to_string());
-    }
-    let profile = state.storage.get_or_create_profile()?;
-    let frame = protocol::FaceMonitorPolicyFrame {
-        target_device_id: target.to_string(),
-        min_confidence: min_confidence.clamp(1, 100),
-        body_min_confidence: body_min_confidence.clamp(1, 100),
-        sample_fps: sample_fps.clamp(1, 5),
-        consecutive_hits: consecutive_hits.clamp(1, 20),
-        cooldown_seconds: face_cooldown_seconds.clamp(5, 86_400),
-        face_cooldown_seconds: face_cooldown_seconds.clamp(5, 86_400),
-        body_cooldown_seconds: body_cooldown_seconds.clamp(5, 86_400),
-        settings_locked,
-        version,
-        issued_by_device_id: profile.device_id.clone(),
-        issued_by_nickname: profile.nickname.clone(),
-        issued_at: chrono::Utc::now().timestamp_millis(),
-    };
-    if target == "*" {
-        for peer in state
-            .storage
-            .list_peers()?
-            .into_iter()
-            .filter(|peer| peer.online)
-        {
-            let _ = state
-                .network
-                .send_face_monitor_policy(app.clone(), &peer.device_id, frame.clone())
-                .await;
-        }
-    } else if target != profile.device_id {
-        if !state
-            .network
-            .send_face_monitor_policy(app.clone(), target, frame.clone())
-            .await?
-        {
-            return Err("目标设备不在线，识别策略未送达".to_string());
-        }
-    }
-    let record = state.storage.upsert_face_monitor_policy(&frame)?;
-    app.emit("face_monitor_policy_received", &record).ok();
-    Ok(record)
-}
-
-#[tauri::command]
-async fn send_face_person_policy(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    target_device_id: String,
-    person_id: String,
-    display_name: String,
-    photo_paths: Vec<String>,
-    expires_at: Option<i64>,
-    enabled: bool,
-    action: String,
-    version: i64,
-) -> Result<FacePersonRecord, String> {
-    ensure_super_admin_session(&state)?;
-    let target = target_device_id.trim();
-    let person_id = person_id.trim();
-    let display_name = display_name.trim();
-    let action = action.trim().to_ascii_lowercase();
-    if target.is_empty() || person_id.is_empty() || display_name.is_empty() {
-        return Err("请填写人员名称、人员标识和下发目标".to_string());
-    }
-    if !matches!(action.as_str(), "upsert" | "disable" | "delete") {
-        return Err("人员规则操作无效".to_string());
-    }
-    let profile = state.storage.get_or_create_profile()?;
-    let (photo_url, photo_urls, photo_sha256, photo_sha256s) = if action == "upsert" {
-        let mut urls = Vec::new();
-        let mut hashes = Vec::new();
-        for raw_path in photo_paths
-            .into_iter()
-            .filter(|path| !path.trim().is_empty())
-            .take(12)
-        {
-            let path = PathBuf::from(raw_path);
-            let metadata =
-                std::fs::metadata(&path).map_err(|err| format!("读取人员照片失败：{err}"))?;
-            if !metadata.is_file() {
-                return Err("人员参考照片必须是本地文件".to_string());
-            }
-            let bytes = std::fs::read(&path).map_err(|err| format!("读取人员照片失败：{err}"))?;
-            let meta = state.file_server.share_file_with_options(
-                path,
-                Some("image/*".to_string()),
-                None,
-            )?;
-            urls.push(meta.url);
-            hashes.push(hex::encode(sha2::Sha256::digest(bytes)));
-        }
-        if urls.is_empty() {
-            return Err("请选择至少一张人员参考照片".to_string());
-        }
-        (urls.first().cloned(), urls, hashes.first().cloned(), hashes)
-    } else {
-        (None, vec![], None, vec![])
-    };
-    let frame = protocol::FacePersonPolicyFrame {
-        person_id: person_id.to_string(),
-        display_name: display_name.to_string(),
-        photo_url,
-        photo_urls,
-        photo_sha256,
-        photo_sha256s,
-        expires_at,
-        enabled,
-        version: version.max(1),
-        action,
-        issued_by_device_id: profile.device_id.clone(),
-        issued_by_nickname: profile.nickname.clone(),
-        issued_at: chrono::Utc::now().timestamp_millis(),
-    };
-    if target == "*" {
-        for peer in state
-            .storage
-            .list_peers()?
-            .into_iter()
-            .filter(|peer| peer.online)
-        {
-            let _ = state
-                .network
-                .send_face_person_policy(app.clone(), &peer.device_id, frame.clone())
-                .await;
-        }
-    } else if target != profile.device_id
-        && !state
-            .network
-            .send_face_person_policy(app.clone(), target, frame.clone())
-            .await?
-    {
-        return Err("目标设备不在线，人员照片未送达".to_string());
-    }
-    let record = state.storage.upsert_face_person(&frame)?;
-    app.emit("face_person_policy_received", &record).ok();
-    Ok(record)
-}
 
 fn local_app_version_info() -> AppVersionInfo {
     AppVersionInfo {
@@ -2602,6 +1128,16 @@ fn powershell_path_literal(path: &Path) -> String {
     powershell_text_literal(&path.to_string_lossy())
 }
 
+/// 以 UTF-8 BOM 写出 PowerShell 脚本，避免中文 Windows 下 PowerShell 5.1 按 GBK（CP936）解析导致语法错误。
+#[cfg(any(target_os = "windows", test))]
+fn write_powershell_script(path: &Path, text: &str) -> std::io::Result<()> {
+    let body = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let mut bytes = Vec::with_capacity(3 + body.len());
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(body.as_bytes());
+    std::fs::write(path, bytes)
+}
+
 /// Builds the detached Windows updater. It keeps its own log because the app must exit before
 /// the installer can replace its executable.
 fn build_remote_update_install_script(
@@ -2644,6 +1180,7 @@ fn build_remote_update_install_script(
 
     Ok(format!(
         r#"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $log = {log_literal}
 function Write-UpdateLog([string]$message) {{
   Add-Content -LiteralPath $log -Value ("$(Get-Date -Format o) $message")
@@ -2686,7 +1223,7 @@ fn schedule_remote_update_install(app: &tauri::AppHandle, package: &Path) -> Res
         std::process::id(),
         running_portable_root().as_deref(),
     )?;
-    std::fs::write(&script, script_text)
+    write_powershell_script(&script, &script_text)
         .map_err(|error| format!("生成远程更新脚本失败：{error}"))?;
     let mut command = std::process::Command::new("powershell.exe");
     command
@@ -3063,6 +1600,120 @@ async fn execute_admin_remote_update(
     schedule_remote_update_install(&app, &package)
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn build_portable_update_script(root: &Path, archive: &Path, app_process_id: u32) -> String {
+    format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$root = '{root}'
+$archive = '{archive}'
+$appProcessId = {app_process_id}
+$staging = Join-Path (Split-Path $archive -Parent) 'staging'
+$backup = Join-Path (Split-Path $archive -Parent) 'backup'
+try {{
+  $deadline = (Get-Date).AddSeconds(45)
+  while (Get-Process -Id $appProcessId -ErrorAction SilentlyContinue) {{
+    if ((Get-Date) -ge $deadline) {{ throw '等待旧版 LanChat 退出超时' }}
+    Start-Sleep -Milliseconds 250
+  }}
+  Expand-Archive -LiteralPath $archive -DestinationPath $staging -Force
+  $payload = Get-ChildItem -LiteralPath $staging -Directory | Select-Object -First 1
+  if ($null -eq $payload) {{ throw '更新包结构无效' }}
+  New-Item -ItemType Directory -Force $backup | Out-Null
+  Copy-Item -Path (Join-Path $root '*') -Destination $backup -Recurse -Force
+  Copy-Item -Path (Join-Path $payload.FullName '*') -Destination $root -Recurse -Force
+  Start-Process -FilePath (Join-Path $root 'lanchat.exe')
+}} catch {{
+  if (Test-Path -LiteralPath $backup) {{
+    try {{
+      Copy-Item -Path (Join-Path $backup '*') -Destination $root -Recurse -Force
+    }} catch {{}}
+  }}
+  if (Test-Path -LiteralPath (Join-Path $root 'lanchat.exe')) {{
+    Start-Process -FilePath (Join-Path $root 'lanchat.exe')
+  }}
+  exit 1
+}}
+"#,
+        root = root.to_string_lossy().replace('\'', "''"),
+        archive = archive.to_string_lossy().replace('\'', "''"),
+        app_process_id = app_process_id
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Default)]
+struct LegacyVisionProgramCleanupReport {
+    removed: Vec<PathBuf>,
+    failed: Vec<(PathBuf, String)>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn cleanup_legacy_vision_program_dirs_in(executable_dir: &Path) -> LegacyVisionProgramCleanupReport {
+    let targets = [
+        executable_dir.join("resources").join("object-models"),
+        executable_dir.join("resources").join("openvino-runtime"),
+        executable_dir.join("object-models"),
+        executable_dir.join("openvino-runtime"),
+    ];
+    let mut report = LegacyVisionProgramCleanupReport::default();
+    for target in targets {
+        match std::fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.file_type().is_dir() => {
+                match std::fs::remove_dir_all(&target) {
+                    Ok(()) => report.removed.push(target),
+                    Err(error) => report.failed.push((target, error.to_string())),
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => report.failed.push((target, error.to_string())),
+        }
+    }
+    report
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_legacy_vision_program_cleanup(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let Some(executable_dir) = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(|dir| dir.to_path_buf()))
+        else {
+            return;
+        };
+        let report = cleanup_legacy_vision_program_dirs_in(&executable_dir);
+        if !report.removed.is_empty() {
+            let detail = report
+                .removed
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(", ");
+            emit_debug_log(
+                &app,
+                "info",
+                "cleanup",
+                "已清理旧版视觉程序目录",
+                Some(detail),
+            );
+        }
+        for (path, error) in report.failed {
+            emit_debug_log(
+                &app,
+                "warn",
+                "cleanup",
+                "清理旧版视觉程序目录失败，将在下次启动重试",
+                Some(format!("{}: {error}", path.to_string_lossy())),
+            );
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn spawn_legacy_vision_program_cleanup(_app: tauri::AppHandle) {}
+
 #[tauri::command]
 async fn install_portable_update(
     app: tauri::AppHandle,
@@ -3109,36 +1760,8 @@ async fn install_portable_update(
         let archive = update_root.join("lanchat-update.zip");
         let script = update_root.join("apply-update.ps1");
         std::fs::write(&archive, bytes).map_err(|error| format!("保存绿色版更新失败：{error}"))?;
-        let script_text = format!(
-            r#"
-$ErrorActionPreference = 'Stop'
-$root = '{root}'
-$archive = '{archive}'
-$appProcessId = {app_process_id}
-$staging = Join-Path (Split-Path $archive -Parent) 'staging'
-$backup = Join-Path (Split-Path $archive -Parent) 'backup'
-try {{
-  $deadline = (Get-Date).AddSeconds(45)
-  while (Get-Process -Id $appProcessId -ErrorAction SilentlyContinue) {{
-    if ((Get-Date) -ge $deadline) {{ throw '等待旧版 LanChat 退出超时' }}
-    Start-Sleep -Milliseconds 250
-  }}
-  Expand-Archive -LiteralPath $archive -DestinationPath $staging -Force
-  $payload = Get-ChildItem -LiteralPath $staging -Directory | Select-Object -First 1
-  if ($null -eq $payload) {{ throw '更新包结构无效' }}
-  New-Item -ItemType Directory -Force $backup | Out-Null
-  Copy-Item -Path (Join-Path $root '*') -Destination $backup -Recurse -Force
-  Copy-Item -Path (Join-Path $payload.FullName '*') -Destination $root -Recurse -Force
-  Start-Process -FilePath (Join-Path $root 'lanchat.exe')
-}} catch {{
-  if (Test-Path -LiteralPath $backup) {{ Copy-Item -Path (Join-Path $backup '*') -Destination $root -Recurse -Force }}
-}}
-"#,
-            root = root.to_string_lossy().replace('\'', "''"),
-            archive = archive.to_string_lossy().replace('\'', "''"),
-            app_process_id = app_process_id
-        );
-        std::fs::write(&script, script_text)
+        let script_text = build_portable_update_script(&root, &archive, app_process_id);
+        write_powershell_script(&script, &script_text)
             .map_err(|error| format!("生成绿色版更新脚本失败：{error}"))?;
         std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
@@ -3224,6 +1847,156 @@ mod platform_info_tests {
         assert_eq!(
             endpoint.as_str(),
             "http://127.0.0.1:18145/files/token/remote-update.json"
+        );
+    }
+
+    #[test]
+    fn cleanup_legacy_vision_program_dirs_removes_only_vision_dirs_and_is_idempotent() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let root = dir.path();
+        std::fs::write(root.join("lanchat.exe"), b"exe").unwrap();
+        let pet_dir = root.join("resources").join("desktop-pets").join("frog-buddy");
+        std::fs::create_dir_all(&pet_dir).unwrap();
+        std::fs::write(pet_dir.join("manifest.json"), b"{}").unwrap();
+
+        let legacy_dirs = [
+            root.join("resources").join("object-models"),
+            root.join("resources").join("openvino-runtime"),
+            root.join("object-models"),
+            root.join("openvino-runtime"),
+        ];
+        for legacy in &legacy_dirs {
+            std::fs::create_dir_all(legacy).unwrap();
+            std::fs::write(legacy.join("dummy.bin"), b"legacy").unwrap();
+        }
+
+        let first = cleanup_legacy_vision_program_dirs_in(root);
+        assert_eq!(first.removed.len(), 4);
+        assert!(first.failed.is_empty());
+        for legacy in &legacy_dirs {
+            assert!(!legacy.exists(), "legacy dir should be removed: {:?}", legacy);
+        }
+        assert!(root.join("lanchat.exe").exists());
+        assert!(pet_dir.join("manifest.json").exists());
+
+        let second = cleanup_legacy_vision_program_dirs_in(root);
+        assert!(second.removed.is_empty());
+        assert!(second.failed.is_empty());
+    }
+
+    #[test]
+    fn portable_update_scripts_extract_top_level_directory_and_copy_to_root() {
+        let portable_script = build_portable_update_script(
+            Path::new("C:/portable/lanchat"),
+            Path::new("C:/temp/lanchat-update/lanchat-update.zip"),
+            999_999,
+        );
+        assert!(portable_script.contains("Expand-Archive -LiteralPath $archive -DestinationPath $staging -Force"));
+        assert!(portable_script.contains("$payload = Get-ChildItem -LiteralPath $staging -Directory | Select-Object -First 1"));
+        assert!(portable_script.contains("Copy-Item -Path (Join-Path $payload.FullName '*') -Destination $root -Recurse -Force"));
+
+        let remote_script = build_remote_update_install_script(
+            Path::new("C:/temp/lanchat-update"),
+            Path::new("C:/temp/lanchat-update/lanchat-windows-portable.zip"),
+            Path::new("C:/portable/lanchat/lanchat.exe"),
+            999_999,
+            Some(Path::new("C:/portable/lanchat")),
+        )
+        .expect("build remote zip update script");
+        let expected_staging =
+            powershell_path_literal(&Path::new("C:/temp/lanchat-update").join("staging"));
+        assert!(remote_script.contains("Expand-Archive -LiteralPath 'C:/temp/lanchat-update/lanchat-windows-portable.zip'"));
+        assert!(remote_script.contains(&format!(
+            "$payload = Get-ChildItem -LiteralPath {expected_staging} -Directory | Select-Object -First 1"
+        )));
+        assert!(remote_script.contains("Copy-Item -Path (Join-Path $payload.FullName '*') -Destination 'C:/portable/lanchat' -Recurse -Force"));
+    }
+
+    #[test]
+    fn write_powershell_script_starts_with_utf8_bom() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("sample.ps1");
+        let body = "Write-Host '中文脚本测试'\n";
+
+        write_powershell_script(&path, body).expect("write powershell script");
+
+        let bytes = std::fs::read(&path).expect("read written script");
+        assert!(bytes.len() >= 3);
+        assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF]);
+        assert_eq!(&bytes[3..], body.as_bytes());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn update_scripts_parse_in_windows_powershell() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let root = dir.path().join("portable");
+        let update_root = dir.path().join("update");
+        std::fs::create_dir_all(&root).expect("create portable root");
+        std::fs::create_dir_all(&update_root).expect("create update root");
+
+        let portable_path = update_root.join("apply-update.ps1");
+        let portable_script = build_portable_update_script(
+            &root,
+            &update_root.join("lanchat-update.zip"),
+            999_999,
+        );
+        write_powershell_script(&portable_path, &portable_script)
+            .expect("write portable update script");
+
+        let remote_path = update_root.join("install-update.ps1");
+        let remote_script = build_remote_update_install_script(
+            &update_root,
+            &update_root.join("lanchat-windows-portable.zip"),
+            &root.join("lanchat.exe"),
+            999_999,
+            Some(&root),
+        )
+        .expect("build remote zip update script");
+        write_powershell_script(&remote_path, &remote_script)
+            .expect("write remote update script");
+
+        // 用 Windows PowerShell 5.1 语法解析器校验两个脚本在中文代码页下无语法错误
+        for script_path in [&portable_path, &remote_path] {
+            let output = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$errors = $null; $tokens = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($env:LANCHAT_PARSE_SCRIPT, [ref]$tokens, [ref]$errors); if ($errors.Count -gt 0) { $errors | ForEach-Object { [Console]::Error.WriteLine($_.Message) }; exit 1 }",
+                ])
+                .env("LANCHAT_PARSE_SCRIPT", script_path)
+                .output()
+                .expect("run powershell parser");
+            assert!(
+                output.status.success(),
+                "PowerShell parser failed for {:?}: stdout={}, stderr={}",
+                script_path,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn portable_update_script_restarts_app_after_failure() {
+        let portable_script = build_portable_update_script(
+            Path::new("C:/portable/lanchat"),
+            Path::new("C:/temp/lanchat-update/lanchat-update.zip"),
+            999_999,
+        );
+        let (_, catch_block) = portable_script
+            .split_once("catch {")
+            .expect("portable update script must have a catch block");
+        let restore_pos = catch_block
+            .find("Copy-Item -Path (Join-Path $backup '*') -Destination $root -Recurse -Force")
+            .expect("catch block must restore backup");
+        let restart_pos = catch_block
+            .find("Start-Process -FilePath (Join-Path $root 'lanchat.exe')")
+            .expect("catch block must restart lanchat.exe under root");
+        assert!(
+            restart_pos > restore_pos,
+            "catch block must restart lanchat.exe after restoring backup"
         );
     }
 }
@@ -5413,7 +4186,7 @@ Write-Host "已放行 Domain / Private / Public：LanChat.exe、TCP 18145、UDP 
 Read-Host "按 Enter 退出"
 "#
         );
-        std::fs::write(&script_path, script)
+        write_powershell_script(&script_path, &script)
             .map_err(|err| format!("创建网络修复脚本失败：{err}"))?;
         let script_arg = format!(
             "-NoProfile -ExecutionPolicy Bypass -File \"{}\"",
@@ -5595,119 +4368,6 @@ pub fn run() {
             network.start(app.handle().clone())?;
             let file_server = FileServer::new();
             file_server.start();
-            let persisted_vision_runtime = storage.load_vision_runtime_state()?;
-            let resource_dir = app.path().resource_dir().ok();
-            // OpenVINO Profile 的 DLL 随 Windows 应用资源分发；加载失败不影响
-            // 现有 ONNX Profile，但保留原因以便从 Debug 日志定位资源布局问题。
-            if let Err(error) =
-                vision::openvino_runtime::configure_packaged_runtime(resource_dir.as_deref())
-            {
-                eprintln!("OpenVINO Runtime 预加载失败: {error}");
-            }
-            let build_model_dirs = |selected: Option<&(String, String, PathBuf)>| {
-                let mut dirs = selected
-                    .map(|(_, _, path)| vec![path.clone()])
-                    .unwrap_or_default();
-                if let Some(resource_dir) = resource_dir.as_ref() {
-                    dirs.push(resource_dir.clone());
-                }
-                dirs
-            };
-            let mut selected_model = storage.active_vision_model_install_path()?;
-            let mut face_monitor = Arc::new(FaceMonitorRuntime::from_candidate_dirs(
-                build_model_dirs(selected_model.as_ref()),
-            ));
-            let mut face_monitor_status = face_monitor.status();
-            let selected_loaded =
-                selected_model
-                    .as_ref()
-                    .is_some_and(|(profile_id, version, _)| {
-                        face_monitor_status.model_profile_id.as_deref() == Some(profile_id.as_str())
-                            && face_monitor_status.model_version.as_deref()
-                                == Some(version.as_str())
-                            && face_monitor_status.model_ready
-                    });
-            if selected_model.is_some() && !selected_loaded {
-                let (failed_profile_id, failed_profile_version, _) = selected_model
-                    .as_ref()
-                    .expect("selected vision model exists")
-                    .clone();
-                selected_model = storage.rollback_failed_vision_model_profile(
-                    &failed_profile_id,
-                    &failed_profile_version,
-                )?;
-                face_monitor = Arc::new(FaceMonitorRuntime::from_candidate_dirs(build_model_dirs(
-                    selected_model.as_ref(),
-                )));
-                face_monitor_status = face_monitor.status();
-            }
-            let vision_mailbox = Arc::new(LatestFrameMailbox::default());
-            let vision_runtime = Arc::new(VisionRuntimeState::restore(persisted_vision_runtime));
-            vision_runtime.mark_model_availability(face_monitor_status.model_ready);
-            if face_monitor_status.model_ready {
-                if let Some((profile_id, profile_version, _)) =
-                    selected_model.as_ref().filter(|(profile_id, version, _)| {
-                        face_monitor_status.model_profile_id.as_deref() == Some(profile_id.as_str())
-                            && face_monitor_status.model_version.as_deref()
-                                == Some(version.as_str())
-                    })
-                {
-                    vision_runtime.set_active_profile(profile_id.clone(), profile_version.clone());
-                    storage.mark_vision_model_profile_healthy(profile_id, profile_version)?;
-                } else {
-                    vision_runtime.set_active_profile(
-                        "baseline",
-                        face_monitor_status
-                            .model_version
-                            .unwrap_or_else(|| "1.0.0".to_string()),
-                    );
-                }
-            }
-            storage.save_vision_runtime_state(&vision_runtime.persisted_state())?;
-            let worker_app = app.handle().clone();
-            let worker_runtime = vision_runtime.clone();
-            let mut worker_active_stream: Option<(String, u64)> = None;
-            let vision_worker = VisionWorker::start(vision_mailbox.clone(), move |frame| {
-                let started_at = std::time::Instant::now();
-                let state = worker_app.state::<AppState>();
-                let stream_key = (frame.stream_id.clone(), frame.stream_generation);
-                if worker_active_stream.as_ref() != Some(&stream_key) {
-                    // 新流不能继承旧摄像头的连续命中和短时追踪状态。
-                    state.face_monitor.prepare_match_frame(&[]);
-                    worker_active_stream = Some(stream_key);
-                }
-                let encoded = match encode_frame_as_jpeg(&frame) {
-                    Ok(encoded) => encoded,
-                    Err(error) => {
-                        emit_debug_log(
-                            &worker_app,
-                            "warn",
-                            "vision",
-                            "视觉帧兼容编码失败，已跳过该帧",
-                            Some(error),
-                        );
-                        worker_runtime.record_processing_failure("VISION_FRAME_ENCODING_FAILED");
-                        return;
-                    }
-                };
-                let result = tauri::async_runtime::block_on(process_face_monitor_frame(
-                    worker_app.clone(),
-                    &state,
-                    &encoded,
-                ));
-                if let Err(error) = result {
-                    emit_debug_log(
-                        &worker_app,
-                        "warn",
-                        "vision",
-                        "视觉 Worker 处理帧失败",
-                        Some(error),
-                    );
-                    worker_runtime.record_processing_failure("VISION_INFERENCE_FAILED");
-                } else {
-                    worker_runtime.record_processing_duration(started_at.elapsed());
-                }
-            });
             let desktop_pet_controller = DesktopPetController::start(app.handle().clone());
             let pet_settings = desktop_pet.settings();
             desktop_pet_controller.set_enabled(pet_settings.enabled);
@@ -5717,6 +4377,7 @@ pub fn run() {
                 desktop_pet.clone(),
                 desktop_pet_controller.clone(),
             );
+            let cleanup_storage = storage.clone();
             app.manage(AppState {
                 storage,
                 network,
@@ -5727,13 +4388,13 @@ pub fn run() {
                 desktop_pet_send_hotkey: Arc::new(Mutex::new(None)),
                 desktop_pet_stop_hotkey: Arc::new(Mutex::new(None)),
                 super_admin_session: Arc::new(Mutex::new(false)),
-                face_monitor,
-                vision_mailbox,
-                vision_runtime,
-                vision_model_catalog: Arc::new(Mutex::new(Vec::new())),
-                vision_model_root: app_dir.join("vision-models"),
-                _vision_worker: vision_worker,
             });
+            spawn_legacy_vision_program_cleanup(app.handle().clone());
+            legacy_vision::spawn_legacy_vision_data_cleanup(
+                app.handle().clone(),
+                cleanup_storage,
+                app_dir,
+            );
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -5746,30 +4407,6 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_platform_info,
-            get_face_monitor_status,
-            get_vision_runtime_snapshot,
-            set_vision_runtime_paused,
-            update_face_monitor_local_settings,
-            submit_face_monitor_frame,
-            submit_vision_frame_raw,
-            get_vision_runtime_diagnostics,
-            list_vision_model_profiles,
-            refresh_vision_model_catalog,
-            install_vision_model_profile,
-            uninstall_vision_model_profile,
-            activate_vision_model_profile,
-            list_face_people,
-            delete_face_person_local,
-            delete_local_face_person_reference_photo,
-            analyze_face_reference_photo_candidates,
-            save_face_reference_photo,
-            create_local_face_person,
-            get_effective_face_monitor_policy,
-            send_face_monitor_policy,
-            send_face_person_policy,
-            list_camera_face_alerts,
-            clear_camera_face_alerts,
-            send_camera_face_alert_feedback,
             get_app_version_info,
             refresh_update_proxy,
             check_for_update,

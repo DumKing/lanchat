@@ -47,7 +47,7 @@ assert.match(runtime, /suppressed_alert_id/, "停止后的同一条告警不得�
 assert.doesNotMatch(feedbackPanel, /details_open\s*=\s*false/, "存在未处理告警时反馈弹窗应保持打开并切换下一条");
 assert.match(runtime, /self\.details_open && state\.pending_count == 0[\s\S]{0,100}self\.details_open = false/, "全部告警反馈完成后才应自动关闭详情");
 assert.match(appVue, /function handleDesktopPetFeedbackAction/, "桌宠反馈应使用独立的严格路由函数");
-assert.doesNotMatch(appVue, /const cameraAlert =[\s\S]{0,320}\?\? latestPendingCameraFaceAlert\.value/, "携带告警 ID 时不能回退并误处理其他自动告警");
+assert.doesNotMatch(appVue, /latestPendingCameraFaceAlert|cameraFaceAlerts/, "核心程序不应保留视觉自动告警状态");
 assert.match(runtime, /pet_press_dragged[\s\S]{0,300}ViewportCommand::StartDrag/, "拖动桌宠时应切换到 Move 动作");
 assert.match(runtime, /emit_action\("open_main_window"/, "普通状态单击桌宠应请求打开主程序");
 assert.match(runtime, /alert_active[\s\S]{0,500}emit_action\("stop_visuals"/, "告警状态单击桌宠应停止告警而不是打开主程序");
